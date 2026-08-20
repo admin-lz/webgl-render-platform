@@ -2,8 +2,9 @@ import * as THREE from 'three'
 
 export const SCENE_BACKGROUND_OPTIONS = [
   { id: 'none', label: 'Grid' },
-  { id: 'neon-tunnel', label: 'Neon Tunnel' },
+  { id: 'learn-basic', label: 'Learn Basic' },
   { id: 'orb-field', label: 'Orb Field' },
+  { id: 'neon-tunnel', label: 'Neon Tunnel' },
 ] as const
 
 export type SceneBackgroundKind = (typeof SCENE_BACKGROUND_OPTIONS)[number]['id']
@@ -14,9 +15,9 @@ export function isShaderBackground(kind: SceneBackgroundKind): kind is ShaderBac
 }
 
 const vertexShader = /* glsl */ `
-void main() {
-  gl_Position = vec4(position.xy, 0.0, 1.0);
-}
+  void main() {
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
 `
 
 const neonTunnelFragment = /* glsl */ `
@@ -46,9 +47,10 @@ float map(vec3 p) {
   p.xy -= q.xy;
 
   float red, blue;
+  
   float e = min(
-    red = length(p.xy - sin(p.y / 12. + vec2(5., 1.))*12.) - 1.,
-    blue = length(p.xy - sin(p.y / 12. + vec2(0., 1.))*12.) - 1.
+    red = length(p.xy - sin(p.y / 12. + vec2(0., 1.))*12.) - 1.,
+    blue = length(p.xy - sin(p.y / 12. + vec2(5., 1.))*12.) - 1.
   );
 
   lights += vec4(2., 1e1, 1e1, 0.) / (.1 + abs(red) / 1e1);
@@ -57,9 +59,11 @@ float map(vec3 p) {
   p = abs(p);
 
   float tex = abs(length(sin(p * cos(p.yzx / 3e1) * 4.) / (p * 4.)));
+
   float tun = min(64. - p.x - p.y + m, 32. - p.y - m);
 
   float d = max(min(m, g), tun) - tex;
+
   return min(e, d);
 }
 
@@ -124,6 +128,47 @@ void main() {
   vec4 col;
   mainImage(col, gl_FragCoord.xy);
   gl_FragColor = col;
+}
+`
+
+/**
+ * Minimal teaching shader — read top to bottom.
+ * Shows only: UV → circle SDF → color → time motion.
+ */
+const learnBasicFragment = /* glsl */ `
+precision highp float;
+
+uniform float iTime;
+uniform vec3 iResolution;
+
+void main() {
+  // 1) 像素坐标 → 0~1
+  vec2 uv = gl_FragCoord.xy / iResolution.xy;
+
+  // 2) 改成 -1~1，原点在屏幕中心；再按宽高比校正（圆才不扁）
+  vec2 p = uv * 2.0 - 1.0;
+  p.x *= iResolution.x / iResolution.y;
+
+  // 3) 背景：从上到下的简单渐变
+  vec3 bg = mix(vec3(0.05, 0.08, 0.18), vec3(0.02, 0.12, 0.28), uv.y);
+
+  // 4) 圆的 SDF：到圆心的距离 - 半径。d<0 圆内，d=0 边上，d>0 圆外
+  vec2 center = vec2(sin(iTime) * 0.4, 0.0); // 圆心左右移动
+  float radius = 0.35;
+  float d = length(p - center) - radius;
+
+  // 5) 边缘柔化：把 d 变成 0~1 的遮罩（1=实心圆）
+  float aa = 0.01;
+  float mask = 1.0 - smoothstep(-aa, aa, d);
+
+  // 6) 圆的颜色 + 一点假高光（越靠圆心越亮）
+  vec3 orb = vec3(0.2, 0.85, 0.95);
+  float glow = 1.0 - smoothstep(0.0, radius, length(p - center));
+  orb += glow * 0.35;
+
+  // 7) 背景和圆按 mask 混合，写到像素
+  vec3 col = mix(bg, orb, mask);
+  gl_FragColor = vec4(col, 1.0);
 }
 `
 
@@ -242,6 +287,7 @@ void main() {
 `
 
 const FRAGMENT_BY_KIND: Record<ShaderBackgroundKind, string> = {
+  'learn-basic': learnBasicFragment,
   'neon-tunnel': neonTunnelFragment,
   'orb-field': orbFieldFragment,
 }
