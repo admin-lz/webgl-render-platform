@@ -2,11 +2,12 @@ import { onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue'
 import type * as CesiumNS from 'cesium'
 import type { BatchRenderJob, RenderPoint } from '@prp/shared'
 import { getCesium } from '@/lib/cesium'
+import { createLitPointsPrimitive } from '@/lib/cesiumLitPoints'
 import type { PreparedPointCloud } from '@/types/preparedPoints'
 
 type CesiumViewer = InstanceType<(typeof CesiumNS)['Viewer']>
-type PointCollection = InstanceType<(typeof CesiumNS)['PointPrimitiveCollection']>
 type LabelCollection = InstanceType<(typeof CesiumNS)['LabelCollection']>
+type Primitive = InstanceType<(typeof CesiumNS)['Primitive']>
 
 function waitForSize(el: HTMLElement, timeoutMs = 3000): Promise<boolean> {
   if (el.clientWidth > 0 && el.clientHeight > 0) return Promise.resolve(true)
@@ -25,12 +26,19 @@ function waitForSize(el: HTMLElement, timeoutMs = 3000): Promise<boolean> {
   })
 }
 
+function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '')
+  const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h
+  const n = Number.parseInt(full, 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
 export function useCesiumViewer(container: Ref<HTMLElement | null>) {
   const viewer = shallowRef<CesiumViewer | null>(null)
   const ready = ref(false)
   const fps = ref(0)
   const initError = ref('')
-  let pointPrimitive: PointCollection | null = null
+  let litPoints: Primitive | null = null
   let labelCollection: LabelCollection | null = null
   let resizeObserver: ResizeObserver | null = null
   let initPromise: Promise<void> | null = null
@@ -107,7 +115,6 @@ export function useCesiumViewer(container: Ref<HTMLElement | null>) {
         destination: Cesium.Cartesian3.fromDegrees(116.4, 39.9, 18_000_000),
       })
 
-      pointPrimitive = v.scene.primitives.add(new Cesium.PointPrimitiveCollection())
       labelCollection = v.scene.primitives.add(new Cesium.LabelCollection())
 
       removeFpsListener = v.scene.postRender.addEventListener(() => {
@@ -140,27 +147,69 @@ export function useCesiumViewer(container: Ref<HTMLElement | null>) {
 
   const clearPoints = () => {
     addToken += 1
-    pointPrimitive?.removeAll()
+    const v = viewer.value
+    if (v && !v.isDestroyed() && litPoints) {
+      v.scene.primitives.remove(litPoints)
+    }
+    litPoints = null
     labelCollection?.removeAll()
   }
 
-  const renderPoints = (points: RenderPoint[], showLabels: boolean) => {
-    if (!viewer.value || !pointPrimitive || !labelCollection) return
+  const mountLitPoints = (
+    positions: Float64Array,
+    colors: Uint8Array,
+    sizes: Float32Array,
+    count: number,
+    additive: boolean,
+  ) => {
+    if (!viewer.value || count <= 0) return
     const Cesium = getCesium()
     clearPoints()
+    const primitive = createLitPointsPrimitive(Cesium, {
+      positions,
+      colors,
+      sizes,
+      count,
+      additive,
+    })
+    if (!primitive) return
+    litPoints = viewer.value.scene.primitives.add(primitive)
+  }
 
-    for (const p of points) {
-      const color = Cesium.Color.fromCssColorString(p.color).withAlpha(0.92)
-      pointPrimitive.add({
-        position: Cesium.Cartesian3.fromDegrees(p.x, p.y, p.z),
-        color,
-        pixelSize: Math.max(6, p.size),
-        outlineColor: Cesium.Color.BLACK.withAlpha(0.35),
-        outlineWidth: 1,
-        disableDepthTestDistance: Number.POSITIVE_INFINITY,
-      })
+  const renderPoints = (
+    points: RenderPoint[],
+    showLabels: boolean,
+    additive: boolean,
+  ) => {
+    if (!viewer.value || !labelCollection) return
+    const Cesium = getCesium()
+    const count = points.length
+    if (count === 0) {
+      clearPoints()
+      return
+    }
 
-      if (showLabels && p.label) {
+    const positions = new Float64Array(count * 3)
+    const colors = new Uint8Array(count * 3)
+    const sizes = new Float32Array(count)
+    for (let i = 0; i < count; i++) {
+      const p = points[i]
+      const c = Cesium.Cartesian3.fromDegrees(p.x, p.y, p.z)
+      positions[i * 3] = c.x
+      positions[i * 3 + 1] = c.y
+      positions[i * 3 + 2] = c.z
+      const [r, g, b] = hexToRgb(p.color)
+      colors[i * 3] = r
+      colors[i * 3 + 1] = g
+      colors[i * 3 + 2] = b
+      sizes[i] = Math.max(6, p.size)
+    }
+
+    mountLitPoints(positions, colors, sizes, count, additive)
+
+    if (showLabels) {
+      for (const p of points) {
+        if (!p.label) continue
         labelCollection.add({
           position: Cesium.Cartesian3.fromDegrees(p.x, p.y, p.z + 8),
           text: p.label,
@@ -177,45 +226,27 @@ export function useCesiumViewer(container: Ref<HTMLElement | null>) {
     }
   }
 
-  /** Fast path: Worker-prepared ECEF + RGB buffers, chunked onto the main thread. */
-  const renderPrepared = (cloud: PreparedPointCloud) => {
-    if (!viewer.value || !pointPrimitive) return
+  /** Fast path: Worker-prepared ECEF + RGB buffers → one custom POINTS Primitive. */
+  const renderPrepared = (cloud: PreparedPointCloud, additive: boolean) => {
+    if (!viewer.value || cloud.count === 0) return
     const Cesium = getCesium()
-    clearPoints()
-    const token = addToken
-    const { count, ecefPositions, colors, sizes } = cloud
-    const chunk = 20_000
-    let i = 0
-
-    const step = () => {
-      if (token !== addToken || !pointPrimitive) return
-      const end = Math.min(i + chunk, count)
-      for (; i < end; i++) {
-        const o = i * 3
-        pointPrimitive.add({
-          position: new Cesium.Cartesian3(
-            ecefPositions[o],
-            ecefPositions[o + 1],
-            ecefPositions[o + 2],
-          ),
-          color: Cesium.Color.fromBytes(colors[o], colors[o + 1], colors[o + 2], 235),
-          pixelSize: Math.max(4, sizes[i]),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        })
-      }
-      if (i < count) requestAnimationFrame(step)
-    }
-    requestAnimationFrame(step)
+    mountLitPoints(
+      cloud.ecefPositions,
+      cloud.colors,
+      cloud.sizes,
+      cloud.count,
+      additive,
+    )
 
     const sample: InstanceType<(typeof CesiumNS)['Cartesian3']>[] = []
-    const stride = Math.max(1, Math.floor(count / 2000))
-    for (let s = 0; s < count; s += stride) {
+    const stride = Math.max(1, Math.floor(cloud.count / 2000))
+    for (let s = 0; s < cloud.count; s += stride) {
       const o = s * 3
       sample.push(
         new Cesium.Cartesian3(
-          ecefPositions[o],
-          ecefPositions[o + 1],
-          ecefPositions[o + 2],
+          cloud.ecefPositions[o],
+          cloud.ecefPositions[o + 1],
+          cloud.ecefPositions[o + 2],
         ),
       )
     }
@@ -262,11 +293,12 @@ export function useCesiumViewer(container: Ref<HTMLElement | null>) {
       return
     }
     resize()
+    const additive = job.style.blend === 'additive'
     if (cloud && cloud.count > 0) {
-      renderPrepared(cloud)
+      renderPrepared(cloud, additive)
       return
     }
-    renderPoints(job.points, Boolean(job.style.showLabels))
+    renderPoints(job.points, Boolean(job.style.showLabels), additive)
     flyToJob(job)
   }
 
@@ -280,7 +312,7 @@ export function useCesiumViewer(container: Ref<HTMLElement | null>) {
       viewer.value.destroy()
     }
     viewer.value = null
-    pointPrimitive = null
+    litPoints = null
     labelCollection = null
     ready.value = false
     fps.value = 0
