@@ -3,6 +3,10 @@ import { nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 import type { BatchRenderJob } from '@prp/shared'
 import { bindThreeJob } from '@/composables/useThree'
 import type { PreparedPointCloud } from '@/types/preparedPoints'
+import {
+  SCENE_BACKGROUND_OPTIONS,
+  type SceneBackgroundKind,
+} from '@/lib/neonTunnelShader'
 
 const props = defineProps<{
   job: BatchRenderJob | null
@@ -13,7 +17,7 @@ const props = defineProps<{
 const el = ref<HTMLElement | null>(null)
 const jobRef = ref<BatchRenderJob | null>(props.job)
 const cloudRef = shallowRef<PreparedPointCloud | null>(props.cloud ?? null)
-const { init, applyJob, fps, tunnelEnabled, setTunnelEnabled } = bindThreeJob(
+const { init, applyJob, fps, backgroundKind, setBackgroundKind } = bindThreeJob(
   el,
   jobRef,
   cloudRef,
@@ -50,6 +54,11 @@ onMounted(() => {
     applyJob(props.job, props.cloud)
   }
 })
+
+function onBackgroundChange(event: Event) {
+  const value = (event.target as HTMLSelectElement).value as SceneBackgroundKind
+  setBackgroundKind(value)
+}
 </script>
 
 <template>
@@ -57,14 +66,11 @@ onMounted(() => {
     <div ref="el" class="canvas-host" />
     <div class="badge">
       Three.js ·
-      <button
-        type="button"
-        class="tog"
-        :class="{ on: tunnelEnabled }"
-        @click="setTunnelEnabled(!tunnelEnabled)"
-      >
-        Neon Tunnel
-      </button>
+      <select class="bg-select" :value="backgroundKind" @change="onBackgroundChange">
+        <option v-for="opt in SCENE_BACKGROUND_OPTIONS" :key="opt.id" :value="opt.id">
+          {{ opt.label }}
+        </option>
+      </select>
       · <span class="fps">{{ fps }} FPS</span>
     </div>
   </div>
@@ -99,20 +105,20 @@ onMounted(() => {
   letter-spacing: 0.02em;
   backdrop-filter: blur(8px);
 }
-.tog {
+.bg-select {
+  width: auto;
   border: 1px solid rgba(45, 212, 191, 0.35);
-  background: transparent;
-  color: var(--muted);
+  background: rgba(8, 14, 26, 0.85);
+  color: var(--text);
   border-radius: 999px;
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 600;
+  outline: none;
   cursor: pointer;
 }
-.tog.on {
-  color: #042f2e;
-  background: linear-gradient(90deg, #2dd4bf, #67e8f9);
-  border-color: transparent;
+.bg-select:focus {
+  border-color: rgba(45, 212, 191, 0.7);
 }
 .fps {
   color: var(--accent);

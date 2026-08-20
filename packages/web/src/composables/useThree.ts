@@ -4,8 +4,10 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { BatchRenderJob, RenderPoint } from '@prp/shared'
 import type { PreparedPointCloud } from '@/types/preparedPoints'
 import {
-  createNeonTunnelBackground,
-  type NeonTunnelBackground,
+  createShaderBackground,
+  isShaderBackground,
+  type SceneBackgroundKind,
+  type ShaderBackground,
 } from '@/lib/neonTunnelShader'
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -78,13 +80,29 @@ function createCirclePointsMaterial(additive: boolean, baseSize: number) {
       uniform float uOpacity;
 
       void main() {
-        // Hard circle with ~1px AA; avoid wide soft falloff that looks blurry
-        vec2 uv = gl_PointCoord * 2.0 - 1.0;
-        float r = length(uv);
-        float aa = fwidth(r);
-        float alpha = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, r)) * uOpacity;
-        if (alpha < 0.01) discard;
-        gl_FragColor = vec4(vColor, alpha);
+        // Sprite local xy == Shadertoy cp; disc radius is 1 (the point quad).
+        vec2 cp = gl_PointCoord * 2.0 - 1.0;
+        float d = length(cp) - 1.0;
+        float aa = fwidth(d);
+        float t = smoothstep(aa, -aa, d);
+        if (t < 0.01) discard;
+
+        vec3 ocol = vColor;
+        vec3 icol = sqrt(ocol) * 2.0;
+        vec3 col = ocol;
+
+        // Hemisphere z from circle: z^2 = r^2 - x^2 - y^2, r = 1
+        float z2 = 1.0 - dot(cp, cp);
+        if (z2 > 0.0) {
+          float z = sqrt(z2);
+          t *= mix(1.0, 0.8, z);
+          vec3 nn = normalize(vec3(cp, z));
+          const vec3 lightDir = normalize(vec3(1.0, 1.5, 2.0));
+          float dd = max(dot(lightDir, nn), 0.0);
+          col = mix(ocol, icol, dd * dd * dd);
+        }
+
+        gl_FragColor = vec4(col, t * uOpacity);
       }
     `,
   })
@@ -93,14 +111,14 @@ function createCirclePointsMaterial(additive: boolean, baseSize: number) {
 export function useThreeScene(container: Ref<HTMLElement | null>) {
   const ready = ref(false)
   const fps = ref(0)
-  const tunnelEnabled = ref(true)
+  const backgroundKind = ref<SceneBackgroundKind>('neon-tunnel')
   const renderer = shallowRef<THREE.WebGLRenderer | null>(null)
   let scene: THREE.Scene | null = null
   let camera: THREE.PerspectiveCamera | null = null
   let controls: OrbitControls | null = null
   let pointsObj: THREE.Points | null = null
   let gridHelper: THREE.GridHelper | null = null
-  let tunnel: NeonTunnelBackground | null = null
+  let background: ShaderBackground | null = null
   let raf = 0
   let resizeObserver: ResizeObserver | null = null
   let frameCount = 0
@@ -281,8 +299,10 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
     el.appendChild(r.domElement)
     renderer.value = r
 
-    tunnel = createNeonTunnelBackground()
-    tunnel.setSize(w * r.getPixelRatio(), h * r.getPixelRatio())
+    background = createShaderBackground(
+      isShaderBackground(backgroundKind.value) ? backgroundKind.value : 'neon-tunnel',
+    )
+    background.setSize(w * r.getPixelRatio(), h * r.getPixelRatio())
 
     controls = new OrbitControls(camera, r.domElement)
     controls.enableDamping = true
@@ -290,7 +310,7 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
 
     gridHelper = new THREE.GridHelper(160, 32, '#2dd4bf', '#1e2a40')
     gridHelper.position.y = 0
-    gridHelper.visible = !tunnelEnabled.value
+    gridHelper.visible = backgroundKind.value === 'none'
     scene.add(gridHelper)
 
     const ambient = new THREE.AmbientLight(0xffffff, 0.55)
@@ -314,11 +334,11 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
       if (!scene || !camera) return
 
       r.clear()
-      if (tunnelEnabled.value && tunnel) {
-        tunnel.uniforms.iTime.value = (ts - startTs) / 1000
-        r.render(tunnel.scene, tunnel.camera)
+      if (isShaderBackground(backgroundKind.value) && background) {
+        background.uniforms.iTime.value = (ts - startTs) / 1000
+        r.render(background.scene, background.camera)
         r.clearDepth()
-      } else if (!tunnelEnabled.value) {
+      } else {
         r.setClearColor(0x0a1220, 1)
         r.clear()
       }
@@ -334,7 +354,7 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
       camera.updateProjectionMatrix()
       renderer.value.setSize(nw, nh)
       const pr = renderer.value.getPixelRatio()
-      tunnel?.setSize(nw * pr, nh * pr)
+      background?.setSize(nw * pr, nh * pr)
       const mat = pointsObj?.material
       if (mat && !Array.isArray(mat) && 'uniforms' in mat) {
         const shader = mat as THREE.ShaderMaterial
@@ -347,10 +367,11 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
     ready.value = true
   }
 
-  const setTunnelEnabled = (on: boolean) => {
-    tunnelEnabled.value = on
-    if (gridHelper) gridHelper.visible = !on
-    if (!on && scene) {
+  const setBackgroundKind = (kind: SceneBackgroundKind) => {
+    backgroundKind.value = kind
+    if (isShaderBackground(kind)) background?.setKind(kind)
+    if (gridHelper) gridHelper.visible = kind === 'none'
+    if (kind === 'none' && scene) {
       scene.fog = new THREE.FogExp2('#0a1220', 0.008)
     } else if (scene) {
       scene.fog = null
@@ -362,8 +383,8 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
     resizeObserver?.disconnect()
     disposePoints()
     controls?.dispose()
-    tunnel?.dispose()
-    tunnel = null
+    background?.dispose()
+    background = null
     gridHelper = null
     if (renderer.value) {
       renderer.value.dispose()
@@ -376,7 +397,7 @@ export function useThreeScene(container: Ref<HTMLElement | null>) {
     fps.value = 0
   })
 
-  return { ready, fps, tunnelEnabled, init, applyJob, setTunnelEnabled }
+  return { ready, fps, backgroundKind, init, applyJob, setBackgroundKind }
 }
 
 export function bindThreeJob(
