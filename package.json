@@ -1,0 +1,23 @@
+{
+  "name": "point-render-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Context-aware agent platform for batch point rendering (Cesium + Three.js)",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"npm run dev -w @prp/server\" \"npm run dev -w @prp/web\"",
+    "dev:server": "npm run dev -w @prp/server",
+    "dev:web": "npm run dev -w @prp/web",
+    "build": "npm run build -w @prp/shared && npm run build -w @prp/server && npm run build -w @prp/web",
+    "start": "npm run start -w @prp/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

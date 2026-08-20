@@ -1,0 +1,12 @@
+node_modules
+dist
+.DS_Store
+*.local
+.env
+.env.*
+!.env.example
+packages/web/dist
+packages/server/dist
+packages/shared/dist
+.vite
+*.log
